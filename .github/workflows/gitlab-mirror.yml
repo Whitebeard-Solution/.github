@@ -1,0 +1,69 @@
+# Managed daily backup: GitHub is authoritative; removed branches are retained in GitLab.
+name: Daily GitLab mirror
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-gitlab-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITLAB_MIRROR_SSH_KEY: ${{ secrets.GITLAB_MIRROR_SSH_KEY }}
+      GITLAB_MIRROR_URL: 'git@gitlab.com:rm.sharifi1381/whitebeard-solution-github-org-config.git'
+    steps:
+      - name: Copy and verify branches, tags, history, and LFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GITLAB_MIRROR_SSH_KEY" || { echo 'Missing mirror SSH key'; exit 1; }
+          umask 077
+          ssh_dir="$RUNNER_TEMP/gitlab-mirror-ssh"
+          mirror_dir="$RUNNER_TEMP/gitlab-mirror.git"
+          mkdir -p "$ssh_dir"
+          printf '%s\n' "$GITLAB_MIRROR_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' 'gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf' > "$ssh_dir/known_hosts"
+          trap 'rm -f -- "$ssh_dir/key"' EXIT
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $ssh_dir/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+          export GIT_TERMINAL_PROMPT=0
+          git config --global credential.https://github.com.helper '!gh auth git-credential'
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git clone --bare "$source_url" "$mirror_dir"
+          git -C "$mirror_dir" remote add gitlab "$GITLAB_MIRROR_URL"
+          git -C "$mirror_dir" config lfs.locksverify false
+          verified=false
+          for attempt in 1 2 3; do
+            git -C "$mirror_dir" fetch --prune origin '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
+            git -C "$mirror_dir" fsck --full --no-reflogs
+            git -C "$mirror_dir" -c lfs.url="$source_url/info/lfs" lfs fetch --all origin
+            git -C "$mirror_dir" lfs push --all gitlab
+            if git -C "$mirror_dir" show-ref --quiet; then
+              git -C "$mirror_dir" push gitlab '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' -o ci.skip
+            fi
+            git -C "$mirror_dir" ls-remote --heads --tags origin | LC_ALL=C sort > "$RUNNER_TEMP/source-refs.txt"
+            git -C "$mirror_dir" ls-remote --heads --tags gitlab | LC_ALL=C sort > "$RUNNER_TEMP/gitlab-refs.txt"
+            LC_ALL=C comm -23 "$RUNNER_TEMP/source-refs.txt" "$RUNNER_TEMP/gitlab-refs.txt" > "$RUNNER_TEMP/missing-refs.txt"
+            if test ! -s "$RUNNER_TEMP/missing-refs.txt"; then
+              verified=true
+              break
+            fi
+            echo "Source changed during copying; refreshing (attempt $attempt)."
+          done
+          test "$verified" = true || { echo 'Mirror reference verification failed'; cat "$RUNNER_TEMP/missing-refs.txt"; exit 1; }
+          {
+            echo '### GitLab mirror verified'
+            echo "Source: $GITHUB_REPOSITORY"
+            echo "Destination: $GITLAB_MIRROR_URL"
+            echo "Verified branch/tag reference entries: $(wc -l < "$RUNNER_TEMP/source-refs.txt")"
+            echo 'History and LFS transferred. Deleted GitHub refs are retained as backup copies.'
+          } >> "$GITHUB_STEP_SUMMARY"
